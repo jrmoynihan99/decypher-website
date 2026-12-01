@@ -314,6 +314,31 @@ Existing snapshots hold the OLD narrow window until the next sync overwrites
 them — `saveSnapshot` uses `.set()` on a deterministic id, so there's no
 history to migrate. Years before the last sync simply read empty until then.
 
+## Growth comparison
+
+Both the All creators table and the per-creator tab can compare the selected
+period against **Previous year** (same months, a year back) or **Previous
+period** (the same number of months immediately before) — QuickBooks' own two
+comparison choices. `comparisonWindows()` in periods.ts defines the windows;
+`listCreatorFinances` sums both (plus the current window) for every row as
+`row.comparison`, so switching between them costs no round trip.
+
+Rules worth knowing before changing it:
+
+- **The open month is never compared.** A window that reaches the current
+  month stops at the last closed one on both sides ("YTD" on 1 Dec compares
+  Jan–Nov vs Jan–Nov); "Last 12 months" rolls back a month to stay twelve. So
+  the comparison's "now" can differ from the period tiles — the UI says so.
+  Only a window that *starts* in the open month is compared as it stands.
+- **A side is null unless the cache holds every month of it** (`windowTotals`
+  in parse.ts) — a half-covered baseline would be a smaller number, not a real
+  one.
+- **Growth is withheld where either side has $0 income** (books not entered,
+  same reasoning as the benchmarks), and growth % where the starting figure
+  isn't positive. Blanks sink in every sort.
+- Each row's windows follow its own fiscal year; the table headers use the
+  calendar year and say so when any creator is off-calendar.
+
 ## Public stats
 
 `lib/quickbooks/public-stats.ts` resolves three tokens written as a stat

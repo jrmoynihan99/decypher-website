@@ -13,7 +13,7 @@
  */
 
 import type { CategoryKey } from "./categories";
-import type { PeriodKey } from "./periods";
+import type { CompareKey, ComparisonWindows, PeriodKey } from "./periods";
 
 /** Integer cents. Divide by 100 exactly once, at the formatter. */
 export type MoneyCents = number;
@@ -173,6 +173,14 @@ export type CreatorFinanceRow = {
   dataStatus: DataStatus;
   dataMessage: string;
   data: ProfitAndLoss | null;
+  /**
+   * Bottom lines for the growth comparison: the period's closed months and the
+   * two windows it can be compared against (see comparisonWindows). Totals
+   * only — the ledger isn't compared. A side is null when the cache doesn't
+   * hold every month of it; the whole thing is null for "all time" or a row
+   * without readable books.
+   */
+  comparison: RowComparison | null;
 
   lastSyncedAt: string | null;
   /** Computed server-side so the UI never does date maths to count stale rows. */
@@ -213,6 +221,17 @@ export type FinancesPayload = {
    * selector can't offer a year that resolves to an empty slice.
    */
   years: number[];
+  /**
+   * The comparison windows on a calendar fiscal year — what the column headers
+   * print. A company on another fiscal year compares its own fiscal months;
+   * `offCalendar` counts those so the UI can say so. Null for "all time".
+   */
+  comparison: (ComparisonWindows & { offCalendar: number }) | null;
+};
+
+export type RowComparison = Record<"current" | CompareKey, ProfitAndLossTotals | null> & {
+  /** This company's own windows — its fiscal year, not the headers' calendar one. */
+  windows: ComparisonWindows;
 };
 
 /** Canonical order — iterate this rather than Object.keys, which isn't ordered. */

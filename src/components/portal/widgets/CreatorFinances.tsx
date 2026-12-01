@@ -56,10 +56,15 @@ import {
   type CategoryKey,
 } from "@/lib/quickbooks/categories";
 import {
+  COMPARE_KEYS,
+  COMPARE_LABELS,
   PERIOD_KEYS,
   PERIOD_LABELS,
   monthLabel,
   monthShortLabel,
+  windowLabel,
+  type CompareKey,
+  type ComparisonWindows,
   type PeriodKey,
 } from "@/lib/quickbooks/periods";
 import type {
@@ -266,6 +271,13 @@ export default function CreatorFinances({
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [banner, setBanner] = useState<ConnectNotice>(notice);
+  /**
+   * Growth comparison, shared by both tabs the way the selection is: turning it
+   * on in the table and opening a creator's breakdown should land on that
+   * creator compared the same way. Off on arrival — the plain period is the
+   * view most people came for.
+   */
+  const [compare, setCompare] = useState<CompareMode>("off");
 
   /**
    * Last request wins. Mattered little when only the period selector called
@@ -498,6 +510,8 @@ export default function CreatorFinances({
           benchmarks={benchmarks}
           selected={current}
           busy={busy}
+          compare={compare}
+          onCompare={setCompare}
           onSelect={select}
           onOpen={(realmId) => {
             setSelected(realmId);
@@ -511,6 +525,9 @@ export default function CreatorFinances({
         <CreatorDetail
           rows={payload.rows}
           selected={current}
+          windows={payload.comparison ?? null}
+          compare={compare}
+          onCompare={setCompare}
           onSelect={select}
           onSync={sync}
           onDisconnect={disconnect}
@@ -687,11 +704,15 @@ function Roster({
   benchmarks,
   selected,
   busy,
+  compare,
+  onCompare,
   onSelect,
   onOpen,
   onSync,
 }: {
   payload: FinancesPayload;
+  compare: CompareMode;
+  onCompare: (mode: CompareMode) => void;
   /** Clients we still hold books for — what every count on this tab is about. */
   live: CreatorFinanceRow[];
   /** Handed back. Kept for their history, out of every total and count here. */
@@ -884,7 +905,14 @@ function Roster({
         </div>
       </Panel>
 
-      <AllCreatorsTable rows={live} disconnected={disconnected} onOpen={onOpen} />
+      <AllCreatorsTable
+        rows={live}
+        disconnected={disconnected}
+        windows={payload.comparison ?? null}
+        compare={compare}
+        onCompare={onCompare}
+        onOpen={onOpen}
+      />
 
       {attention.length ? (
         <Panel title={`Needs attention (${attention.length})`} bodyClassName="px-0 py-0">
@@ -1028,8 +1056,13 @@ function TotalCells({ totals }: { totals: ProfitAndLossTotals }) {
 /* ─────────────────────── all creators, sortable ─────────────────────── */
 
 type SortKey = "name" | "income" | "expenses" | "netOperatingIncome" | "netIncome" | "margin";
+/** The comparison's columns — a separate set, with its own remembered sort. */
+type GrowthSortKey = "name" | "before" | "after" | "growth" | "growthPct";
 
-const SORT_COLUMNS: { key: SortKey; label: string; align: "left" | "right" }[] = [
+type Sort<K extends string> = { key: K; dir: "asc" | "desc" };
+type Column<K extends string> = { key: K; label: string; align: "left" | "right" };
+
+const SORT_COLUMNS: Column<SortKey>[] = [
   { key: "name", label: "Creator", align: "left" },
   { key: "income", label: "Income", align: "right" },
   { key: "expenses", label: "Expenses", align: "right" },
@@ -1037,6 +1070,13 @@ const SORT_COLUMNS: { key: SortKey; label: string; align: "left" | "right" }[] =
   { key: "netIncome", label: "Net profit", align: "right" },
   { key: "margin", label: "Margin", align: "right" },
 ];
+
+/** Same column click, other direction; new column, its natural direction. */
+function nextSort<K extends string>(current: Sort<K>, key: K): Sort<K> {
+  if (key === current.key) return { key, dir: current.dir === "asc" ? "desc" : "asc" };
+  // Names read naturally A→Z; money reads naturally biggest-first.
+  return { key, dir: key === "name" ? "asc" : "desc" };
+}
 
 /** Sort value for a row, or null when there are no readable books. */
 function sortValue(row: CreatorFinanceRow, key: SortKey): number | string | null {
@@ -1046,6 +1086,83 @@ function sortValue(row: CreatorFinanceRow, key: SortKey): number | string | null
   if (key === "expenses") return expensesOf(t);
   if (key === "margin") return netMargin(t);
   return t[key];
+}
+
+/* ── growth comparison ── */
+
+type CompareMode = "off" | CompareKey;
+
+type GrowthMetric = "income" | "expenses" | "netOperatingIncome" | "netIncome" | "margin";
+
+const GROWTH_METRICS: { key: GrowthMetric; label: string }[] = [
+  { key: "income", label: "Income" },
+  { key: "expenses", label: "Expenses" },
+  { key: "netOperatingIncome", label: "Net operating" },
+  { key: "netIncome", label: "Net profit" },
+  { key: "margin", label: "Margin" },
+];
+
+function metricOf(t: ProfitAndLossTotals, metric: GrowthMetric): number | null {
+  if (metric === "expenses") return expensesOf(t);
+  if (metric === "margin") return netMargin(t);
+  return t[metric];
+}
+
+/** One creator, one metric, two windows. Every field null-able on its own. */
+type Growth = {
+  before: number | null;
+  after: number | null;
+  /** after − before: cents, or a ratio for margin (printed as points). */
+  growth: number | null;
+  growthPct: number | null;
+};
+
+/**
+ * Growth is withheld — not zeroed — where either side shows no income.
+ *
+ * A $0 year in this book is nearly always books that aren't in QuickBooks yet,
+ * the same reasoning that keeps zero-income creators out of the benchmarks. A
+ * creator whose 2025 was never entered would otherwise "grow" by their entire
+ * 2026 and top every growth sort, and one whose 2026 isn't done yet would sit
+ * at the bottom at −100%. Both are findings about bookkeeping, not growth.
+ *
+ * The percentage is dropped as well when the starting figure isn't positive —
+ * the same rule as the benchmark differences: "+240% of a −$4,000 loss" says
+ * nothing. Margin has no percentage at all; a ratio moves in points.
+ */
+function growthOf(row: CreatorFinanceRow, mode: CompareKey, metric: GrowthMetric): Growth | null {
+  const c = row.comparison;
+  if (!c) return null;
+  const a = c[mode];
+  const b = c.current;
+  const before = a ? metricOf(a, metric) : null;
+  const after = b ? metricOf(b, metric) : null;
+  if (!a || !b || a.income === 0 || b.income === 0 || before === null || after === null) {
+    return { before, after, growth: null, growthPct: null };
+  }
+  const growth = after - before;
+  const growthPct = metric !== "margin" && before > 0 ? growth / before : null;
+  return { before, after, growth, growthPct };
+}
+
+/** Generic over the two column sets; unknowns last in both directions. */
+function compareRows<T>(
+  a: T,
+  b: T,
+  value: (x: T) => number | string | null,
+  name: (x: T) => string,
+  dir: "asc" | "desc",
+): number {
+  const va = value(a);
+  const vb = value(b);
+  if (va == null && vb == null) return name(a).localeCompare(name(b));
+  if (va == null) return 1;
+  if (vb == null) return -1;
+  const cmp =
+    typeof va === "string" && typeof vb === "string"
+      ? va.localeCompare(vb)
+      : Number(va) - Number(vb);
+  return dir === "asc" ? cmp : -cmp;
 }
 
 /**
@@ -1060,22 +1177,51 @@ function sortValue(row: CreatorFinanceRow, key: SortKey): number | string | null
  * Rows with no readable books always sink to the bottom regardless of
  * direction — they aren't "worst", they're unknown, and letting them top a
  * descending sort would be a lie about who is doing badly.
+ *
+ * Compare swaps the columns for one metric across two windows — the period
+ * and the one before it — with growth in dollars and percent, laid out the way
+ * QuickBooks' own comparison report is. One metric at a time because the
+ * question is "who grew", and five metrics × four columns is the wall this
+ * panel exists to avoid. The two column sets keep their own sort, so flipping
+ * compare on and off doesn't lose either.
  */
 function AllCreatorsTable({
   rows,
   disconnected,
+  windows,
+  compare,
+  onCompare,
   onOpen,
 }: {
   /** Live connections only — the count in the header is this list's length. */
   rows: CreatorFinanceRow[];
   /** Handed back. Off by default; shown on request, never counted. */
   disconnected: CreatorFinanceRow[];
+  /** Calendar-year comparison windows, for the headers. Null for "all time". */
+  windows: FinancesPayload["comparison"];
+  /** Shared with the per-creator tab, like the selection. */
+  compare: CompareMode;
+  onCompare: (mode: CompareMode) => void;
   onOpen: (realmId: string) => void;
 }) {
   const [open, setOpen] = useState(false);
-  const [sort, setSort] = useState<SortKey>("income");
-  const [dir, setDir] = useState<"asc" | "desc">("desc");
+  const [plainSort, setPlainSort] = useState<Sort<SortKey>>({ key: "income", dir: "desc" });
+  const [growthSort, setGrowthSort] = useState<Sort<GrowthSortKey>>({
+    key: "growth",
+    dir: "desc",
+  });
   const [withDisconnected, setWithDisconnected] = useState(false);
+  const [metric, setMetric] = useState<GrowthMetric>("income");
+
+  // Derived, not stored: switching the page to "all time" mid-comparison
+  // leaves `compare` set, and the table falls back until there's a period
+  // with something before it again.
+  const mode: CompareKey | null = compare !== "off" && windows ? compare : null;
+  // Margin has no % column; a sort parked on it falls back to its neighbour.
+  const activeGrowthSort: Sort<GrowthSortKey> =
+    metric === "margin" && growthSort.key === "growthPct"
+      ? { key: "growth", dir: growthSort.dir }
+      : growthSort;
 
   const shown = useMemo(
     () => (withDisconnected ? [...rows, ...disconnected] : rows),
@@ -1083,31 +1229,45 @@ function AllCreatorsTable({
   );
 
   const sorted = useMemo(() => {
-    const out = [...shown];
-    out.sort((a, b) => {
-      const va = sortValue(a, sort);
-      const vb = sortValue(b, sort);
-      // Unknowns last, both directions.
-      if (va == null && vb == null) return a.displayName.localeCompare(b.displayName);
-      if (va == null) return 1;
-      if (vb == null) return -1;
-      const cmp =
-        typeof va === "string" && typeof vb === "string"
-          ? va.localeCompare(vb)
-          : Number(va) - Number(vb);
-      return dir === "asc" ? cmp : -cmp;
-    });
+    const out = shown.map((row) => ({
+      row,
+      growth: mode ? growthOf(row, mode, metric) : null,
+    }));
+    const name = (x: (typeof out)[number]) => x.row.displayName;
+    out.sort((a, b) =>
+      mode
+        ? compareRows(
+            a,
+            b,
+            (x) =>
+              activeGrowthSort.key === "name"
+                ? x.row.displayName.toLowerCase()
+                : (x.growth?.[activeGrowthSort.key] ?? null),
+            name,
+            activeGrowthSort.dir,
+          )
+        : compareRows(a, b, (x) => sortValue(x.row, plainSort.key), name, plainSort.dir),
+    );
     return out;
-  }, [shown, sort, dir]);
+  }, [shown, mode, metric, activeGrowthSort.key, activeGrowthSort.dir, plainSort]);
 
-  const toggle = (key: SortKey) => {
-    if (key === sort) {
-      setDir((d) => (d === "asc" ? "desc" : "asc"));
-    } else {
-      setSort(key);
-      // Names read naturally A→Z; money reads naturally biggest-first.
-      setDir(key === "name" ? "asc" : "desc");
-    }
+  const columns: Column<string>[] =
+    mode && windows
+      ? [
+          { key: "name", label: "Creator", align: "left" },
+          { key: "before", label: windowLabel(windows[mode]), align: "right" },
+          { key: "after", label: windowLabel(windows.current), align: "right" },
+          { key: "growth", label: metric === "margin" ? "Change" : "Growth", align: "right" },
+          ...(metric === "margin"
+            ? []
+            : [{ key: "growthPct", label: "Growth %", align: "right" } as const]),
+        ]
+      : SORT_COLUMNS;
+  const sort: Sort<string> = mode ? activeGrowthSort : plainSort;
+
+  const toggle = (key: string) => {
+    if (mode) setGrowthSort(nextSort(activeGrowthSort, key as GrowthSortKey));
+    else setPlainSort((s) => nextSort(s, key as SortKey));
   };
 
   return (
@@ -1145,7 +1305,8 @@ function AllCreatorsTable({
     >
       {!open ? (
         <p className="text-[12.5px] text-dusk">
-          Every connected creator in one table, sortable by any column.
+          Every connected creator in one table, sortable by any column — or compared
+          against the previous year or period, with growth.
           {disconnected.length
             ? ` ${disconnected.length} disconnected ${
                 disconnected.length === 1 ? "client is" : "clients are"
@@ -1153,59 +1314,379 @@ function AllCreatorsTable({
             : ""}
         </p>
       ) : (
-        <div className="overflow-x-auto">
-          <table className="w-full border-collapse text-[13px]">
-            <thead>
-              <tr>
-                {SORT_COLUMNS.map((col) => {
-                  const active = sort === col.key;
-                  return (
-                    <TableHead
-                      key={col.key}
-                      align={col.align}
-                      ariaSort={active ? (dir === "asc" ? "ascending" : "descending") : "none"}
-                    >
+        <>
+          <div className="flex flex-wrap items-end gap-3 px-4 py-3.5">
+            <CompareSelect windows={windows} value={compare} onChange={onCompare} />
+            {mode ? (
+              <Field label="Metric" className="w-[180px]">
+                <SelectInput
+                  value={metric}
+                  onChange={(e) => setMetric(e.target.value as GrowthMetric)}
+                >
+                  {GROWTH_METRICS.map((m) => (
+                    <option key={m.key} value={m.key}>
+                      {m.label}
+                    </option>
+                  ))}
+                </SelectInput>
+              </Field>
+            ) : null}
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full border-collapse text-[13px]">
+              <thead>
+                <tr>
+                  {columns.map((col) => {
+                    const active = sort.key === col.key;
+                    return (
+                      <TableHead
+                        key={col.key}
+                        align={col.align}
+                        ariaSort={
+                          active ? (sort.dir === "asc" ? "ascending" : "descending") : "none"
+                        }
+                      >
+                        <button
+                          type="button"
+                          onClick={() => toggle(col.key)}
+                          className={`cursor-pointer font-mono uppercase tracking-[0.8px] transition-colors duration-150 hover:text-fog ${
+                            active ? "text-magenta" : "text-dusk"
+                          }`}
+                        >
+                          {col.label}
+                          <span aria-hidden className="ml-1">
+                            {active ? (sort.dir === "asc" ? "↑" : "↓") : "↕"}
+                          </span>
+                        </button>
+                      </TableHead>
+                    );
+                  })}
+                </tr>
+              </thead>
+              <tbody>
+                {sorted.map(({ row, growth }) => (
+                  <tr key={row.realmId} className="hover:bg-white/[0.02]">
+                    <TableCell align="left">
                       <button
                         type="button"
-                        onClick={() => toggle(col.key)}
-                        className={`cursor-pointer font-mono uppercase tracking-[0.8px] transition-colors duration-150 hover:text-fog ${
-                          active ? "text-magenta" : "text-dusk"
-                        }`}
+                        onClick={() => onOpen(row.realmId)}
+                        className="cursor-pointer text-left font-body text-[13px] text-fog transition-colors duration-150 hover:text-magenta"
                       >
-                        {col.label}
-                        <span aria-hidden className="ml-1">
-                          {active ? (dir === "asc" ? "↑" : "↓") : "↕"}
-                        </span>
+                        {row.displayName}
                       </button>
-                    </TableHead>
-                  );
-                })}
-              </tr>
-            </thead>
-            <tbody>
-              {sorted.map((row) => (
-                <tr key={row.realmId} className="hover:bg-white/[0.02]">
-                  <TableCell align="left">
-                    <button
-                      type="button"
-                      onClick={() => onOpen(row.realmId)}
-                      className="cursor-pointer text-left font-body text-[13px] text-fog transition-colors duration-150 hover:text-magenta"
-                    >
-                      {row.displayName}
-                    </button>
-                    {row.connection === "disabled" ? (
-                      <span className="ml-2 font-mono text-[10px] uppercase tracking-[1px] text-faint">
-                        disconnected
-                      </span>
-                    ) : null}
-                  </TableCell>
-                  {row.data ? <TotalCells totals={row.data} /> : <BlankCells />}
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+                      {row.connection === "disabled" ? (
+                        <span className="ml-2 font-mono text-[10px] uppercase tracking-[1px] text-faint">
+                          disconnected
+                        </span>
+                      ) : null}
+                    </TableCell>
+                    {mode ? (
+                      <GrowthCells growth={growth} metric={metric} />
+                    ) : row.data ? (
+                      <TotalCells totals={row.data} />
+                    ) : (
+                      <BlankCells />
+                    )}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          {mode && windows ? (
+            <div className="px-4 pb-4">
+              <GrowthNote windows={windows} mode={mode} metric={metric} />
+            </div>
+          ) : null}
+        </>
       )}
+    </Panel>
+  );
+}
+
+/** Before, after, and the move between them — for one creator, one metric. */
+function GrowthCells({ growth, metric }: { growth: Growth | null; metric: GrowthMetric }) {
+  const show = (v: number | null | undefined) =>
+    v == null ? "—" : metric === "margin" ? pct(v) : usd(v);
+  // Same rule as the benchmark differences: spend going up isn't a finding on
+  // its own, so expenses don't get a good/bad colour.
+  const tone = (v: number) =>
+    metric === "expenses" ? "text-mist" : v >= 0 ? "text-teal" : "text-danger";
+  return (
+    <>
+      <TableCell>
+        <span className="text-mist">{show(growth?.before)}</span>
+      </TableCell>
+      <TableCell>{show(growth?.after)}</TableCell>
+      <TableCell>
+        {growth?.growth == null ? (
+          <span className="text-faint">—</span>
+        ) : (
+          <span className={tone(growth.growth)}>
+            {metric === "margin" ? signedPts(growth.growth) : signedUsd(growth.growth)}
+          </span>
+        )}
+      </TableCell>
+      {metric === "margin" ? null : (
+        <TableCell>
+          {growth?.growthPct == null ? (
+            <span className="text-faint">—</span>
+          ) : (
+            <span className={tone(growth.growthPct)}>{signedPct(growth.growthPct)}</span>
+          )}
+        </TableCell>
+      )}
+    </>
+  );
+}
+
+/**
+ * What the comparison actually compared. On screen rather than in a tooltip:
+ * the trimmed open month in particular changes what "this year" means, and
+ * a reader who doesn't know that reads every number in the table wrong.
+ */
+function GrowthNote({
+  windows,
+  mode,
+  metric,
+}: {
+  windows: NonNullable<FinancesPayload["comparison"]>;
+  mode: CompareKey;
+  metric: GrowthMetric;
+}) {
+  const now = windowLabel(windows.current);
+  const then = windowLabel(windows[mode]);
+  return (
+    <Note>
+      {windows.openMonth ? (
+        <>
+          {monthLabel(windows.openMonth)} is still open, so the comparison stops at the
+          last closed month on both sides — {now} against {then}. A month and a day set
+          against a full one would read as every creator shrinking.{" "}
+        </>
+      ) : windows.inProgress ? (
+        <>
+          {now} is still open, so this sets a month in progress against a finished one —
+          growth reads low until it closes.{" "}
+        </>
+      ) : null}
+      Growth is left blank where either side shows no income: that&rsquo;s nearly always
+      books that aren&rsquo;t in QuickBooks yet, and a $0 starting point would put them at
+      the top of every growth sort. Blanks sink to the bottom either way.{" "}
+      {metric === "margin"
+        ? "Margin moves in points, so there's no percentage column."
+        : "Growth % is dropped where the starting figure isn't positive — a percentage of a loss means nothing."}{" "}
+      A dash in the {then} column means those months are older than the history we keep.
+      {windows.offCalendar ? (
+        <>
+          {" "}
+          {windows.offCalendar === 1
+            ? "One creator is"
+            : `${windows.offCalendar} creators are`}{" "}
+          on a non-calendar fiscal year and {windows.offCalendar === 1 ? "is" : "are"}{" "}
+          compared over their own fiscal months, so the headers are approximate for them.
+        </>
+      ) : null}
+    </Note>
+  );
+}
+
+/**
+ * The comparison picker both tabs share. Each option names its months — "the
+ * previous period" of eleven months of YTD is Feb–Dec of last year, which
+ * nobody guesses from the words alone.
+ */
+function CompareSelect({
+  windows,
+  value,
+  onChange,
+}: {
+  windows: ComparisonWindows | null;
+  value: CompareMode;
+  onChange: (mode: CompareMode) => void;
+}) {
+  return (
+    <Field label="Compare to" className="w-[260px]">
+      <SelectInput
+        value={windows ? value : "off"}
+        disabled={!windows}
+        onChange={(e) => onChange(e.target.value as CompareMode)}
+      >
+        <option value="off">{windows ? "Off" : "Off — nothing before all time"}</option>
+        {windows
+          ? COMPARE_KEYS.map((key) => (
+              <option key={key} value={key}>
+                {COMPARE_LABELS[key]} · {windowLabel(windows[key])}
+              </option>
+            ))
+          : null}
+      </SelectInput>
+    </Field>
+  );
+}
+
+type CompareLine = {
+  label: string;
+  get: (t: ProfitAndLossTotals) => number | null;
+  /** Good/bad colouring. Off for costs — see GrowthCells. */
+  tone: boolean;
+  total?: boolean;
+  /** A ratio: shown as a percentage, moved in points, no growth %. */
+  ratio?: boolean;
+};
+
+/**
+ * One creator's P&L in two windows — the per-creator half of the comparison,
+ * laid out as QuickBooks' comparison report is: before, after, growth, growth %.
+ *
+ * Its own panel rather than a sub-line on the tiles above, because the tiles
+ * show the period as selected and this shows it as COMPARED, which stops at
+ * the last closed month. A tile reading $500,000 with "+18%" beneath it,
+ * where the 18% was measured over a different eleven months, is two numbers
+ * that look like one.
+ */
+function CreatorComparison({ row, mode }: { row: CreatorFinanceRow; mode: CompareKey }) {
+  const c = row.comparison;
+  if (!c) return null;
+  const w = c.windows;
+  const now = windowLabel(w.current);
+  const then = windowLabel(w[mode]);
+  const a = c[mode];
+  const b = c.current;
+  const title = `${now} vs. ${then}`;
+
+  if (!a || !b) {
+    return (
+      <Panel title={title}>
+        <p className="text-[13.5px] leading-relaxed text-mist">
+          {!b
+            ? `This creator's last sync doesn't reach the end of ${now} yet — sync them and the comparison fills in.`
+            : `${then} is older than the history we keep, so there's nothing to set this period against.`}
+        </p>
+      </Panel>
+    );
+  }
+
+  // Same rule as the table: a side with no income is books not entered, not a
+  // collapse, so the moves are withheld rather than shown as ±100%.
+  const missing = a.income === 0 ? then : b.income === 0 ? now : null;
+  const either = (f: (t: ProfitAndLossTotals) => number) => f(a) !== 0 || f(b) !== 0;
+
+  const lines: CompareLine[] = [
+    { label: "Income", get: (t) => t.income, tone: true },
+    ...(either((t) => t.costOfGoodsSold)
+      ? [
+          { label: "Cost of goods sold", get: (t: ProfitAndLossTotals) => t.costOfGoodsSold, tone: false },
+          { label: "Gross profit", get: (t: ProfitAndLossTotals) => t.grossProfit, tone: true, total: true },
+        ]
+      : []),
+    { label: "Operating expenses", get: (t) => t.expenses, tone: false },
+    { label: "Net operating profit", get: (t) => t.netOperatingIncome, tone: true, total: true },
+    ...(either((t) => t.otherIncome)
+      ? [{ label: "Other income", get: (t: ProfitAndLossTotals) => t.otherIncome, tone: true }]
+      : []),
+    ...(either((t) => t.otherExpenses)
+      ? [{ label: "Other expenses", get: (t: ProfitAndLossTotals) => t.otherExpenses, tone: false }]
+      : []),
+    { label: "Net profit", get: (t) => t.netIncome, tone: true, total: true },
+    { label: "Operating margin", get: operatingMargin, tone: true, ratio: true },
+    { label: "Net margin", get: netMargin, tone: true, ratio: true },
+  ];
+
+  return (
+    <Panel title={title} bodyClassName="px-0 py-0">
+      <div className="overflow-x-auto">
+        <table className="w-full min-w-[560px] border-collapse text-[13px]">
+          <thead>
+            <tr>
+              <TableHead align="left">{COMPARE_LABELS[mode]}</TableHead>
+              <TableHead>{then}</TableHead>
+              <TableHead>{now}</TableHead>
+              <TableHead>Growth</TableHead>
+              <TableHead>Growth %</TableHead>
+            </tr>
+          </thead>
+          <tbody>
+            {lines.map((line) => {
+              const before = line.get(a);
+              const after = line.get(b);
+              const growth =
+                missing || before === null || after === null ? null : after - before;
+              const growthPct =
+                growth === null || line.ratio || before === null || before <= 0
+                  ? null
+                  : growth / before;
+              const show = (v: number | null) =>
+                v === null ? "—" : line.ratio ? pct(v) : usd(v);
+              const tone = (v: number) =>
+                !line.tone ? "text-mist" : v >= 0 ? "text-teal" : "text-danger";
+              return (
+                <tr
+                  key={line.label}
+                  className={line.ratio && line.label === "Operating margin" ? "border-t-2 border-edge-mid" : ""}
+                >
+                  <TableCell align="left">
+                    <span
+                      className={`font-body ${
+                        line.total ? "font-semibold text-fog" : "text-mist"
+                      }`}
+                    >
+                      {line.label}
+                    </span>
+                  </TableCell>
+                  <TableCell>
+                    <span className="text-mist">{show(before)}</span>
+                  </TableCell>
+                  <TableCell>
+                    <span className={line.total ? "text-fog" : ""}>{show(after)}</span>
+                  </TableCell>
+                  <TableCell>
+                    {growth === null ? (
+                      <span className="text-faint">—</span>
+                    ) : (
+                      <span className={tone(growth)}>
+                        {line.ratio ? signedPts(growth) : signedUsd(growth)}
+                      </span>
+                    )}
+                  </TableCell>
+                  <TableCell>
+                    {growthPct === null ? (
+                      <span className="text-faint">—</span>
+                    ) : (
+                      <span className={tone(growthPct)}>{signedPct(growthPct)}</span>
+                    )}
+                  </TableCell>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+      <div className="px-4 pb-4">
+        {missing ? (
+          <Note className="text-ember">
+            No income in {missing}, so growth is left blank — that&rsquo;s nearly always
+            books that aren&rsquo;t in QuickBooks yet, and against a $0 every line would
+            read as ±100%.
+          </Note>
+        ) : null}
+        <Note>
+          {w.openMonth ? (
+            <>
+              {monthLabel(w.openMonth)} is still open, so both sides stop at the last
+              closed month — which is why {now} here can differ from the tiles above.{" "}
+            </>
+          ) : w.inProgress ? (
+            <>
+              {now} is still open, so this sets a month in progress against a finished
+              one — growth reads low until it closes.{" "}
+            </>
+          ) : null}
+          Growth % is left out where the starting figure isn&rsquo;t positive, and margins
+          move in points rather than percent.
+        </Note>
+      </div>
     </Panel>
   );
 }
@@ -1284,6 +1765,12 @@ const signedUsd = (cents: MoneyCents) =>
 
 const signedPct = (v: number) => (v < 0 ? "−" : "+") + pct(Math.abs(v), 0);
 
+/** A move between two ratios, in percentage points. */
+const signedPts = (ratioDelta: number) => {
+  const points = ratioDelta * 100;
+  return (points < 0 ? "−" : "+") + Math.abs(points).toFixed(1) + " pts";
+};
+
 /** Margin is a ratio, so the gap between two of them is points, not dollars. */
 function marginDelta(row: ProfitAndLossTotals, benchmark: ProfitAndLossTotals) {
   const a = netMargin(row);
@@ -1337,6 +1824,9 @@ function marginLabel(totals: ProfitAndLossTotals): string | null {
 function CreatorDetail({
   rows,
   selected,
+  windows,
+  compare,
+  onCompare,
   onSelect,
   onSync,
   onDisconnect,
@@ -1344,6 +1834,10 @@ function CreatorDetail({
 }: {
   rows: CreatorFinanceRow[];
   selected: CreatorFinanceRow | null;
+  /** Calendar windows — the picker's fallback until a creator is chosen. */
+  windows: FinancesPayload["comparison"];
+  compare: CompareMode;
+  onCompare: (mode: CompareMode) => void;
   onSelect: (realmId: string) => void;
   onSync: (realmId: string) => void;
   onDisconnect: (row: CreatorFinanceRow) => void;
@@ -1357,6 +1851,10 @@ function CreatorDetail({
   const d = selected?.data ?? null;
   const syncing = !!selected && busy === selected.realmId;
   const disconnecting = !!selected && busy === `disconnect:${selected.realmId}`;
+  // The creator's own windows once one is picked: a July fiscal year compares
+  // July–June, and the picker should say so rather than print the calendar.
+  const ownWindows = selected?.comparison?.windows ?? windows;
+  const mode: CompareKey | null = compare !== "off" && windows ? compare : null;
 
   /**
    * Net OPERATING profit, not net profit: the two lines above it are income and
@@ -1388,15 +1886,18 @@ function CreatorDetail({
   return (
     <div className="flex flex-col gap-5">
       <div className="flex flex-wrap items-end justify-between gap-3">
-        <SearchSelect
-          label="Creator"
-          className="w-[280px]"
-          value={selected?.realmId ?? ""}
-          onChange={onSelect}
-          options={options}
-          placeholder="Search creators…"
-          emptyLabel="No creator by that name."
-        />
+        <div className="flex flex-wrap items-end gap-3">
+          <SearchSelect
+            label="Creator"
+            className="w-[280px]"
+            value={selected?.realmId ?? ""}
+            onChange={onSelect}
+            options={options}
+            placeholder="Search creators…"
+            emptyLabel="No creator by that name."
+          />
+          <CompareSelect windows={ownWindows} value={compare} onChange={onCompare} />
+        </div>
         {selected ? (
           <div className="flex items-center gap-3">
             <span className="text-[11.5px] text-dusk">
@@ -1467,6 +1968,8 @@ function CreatorDetail({
           </KpiRow>
 
           <OperatingMarginMeter totals={d} />
+
+          {mode && selected ? <CreatorComparison row={selected} mode={mode} /> : null}
 
           {d.months.length > 1 ? (
             <Panel title="Month by month">

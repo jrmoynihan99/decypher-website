@@ -20,9 +20,10 @@ import { aggregateRows } from "./aggregate";
 import { NO_OVERRIDES } from "./categories";
 import { listConnections, type ConnectionRow } from "./connections";
 import { getOverridesFor } from "./overrides";
-import { recategorize, slicePnl } from "./parse";
+import { recategorize, slicePnl, windowTotals } from "./parse";
 import {
   availableYears,
+  comparisonWindows,
   resolvePeriod,
   sliceIndices,
   type PeriodKey,
@@ -35,6 +36,7 @@ import {
   type FinancesPayload,
   type PnlSection,
   type ProfitAndLoss,
+  type RowComparison,
 } from "./types";
 
 const COLLECTION = "quickbooksSnapshots";
@@ -199,8 +201,19 @@ export async function listCreatorFinances(
   now = new Date(),
 ): Promise<FinancesPayload> {
   const connections = await listConnections();
+  // Header labels for the comparison, on a calendar year. Each row below is
+  // compared over its OWN fiscal months; offCalendar is how the UI knows to
+  // say that for the few where the two differ.
+  const calendarWindows = comparisonWindows(period, now, 1);
   if (!connections.length) {
-    return { period, basis, rows: [], aggregate: aggregateRows([]), years: [] };
+    return {
+      period,
+      basis,
+      rows: [],
+      aggregate: aggregateRows([]),
+      years: [],
+      comparison: calendarWindows ? { ...calendarWindows, offCalendar: 0 } : null,
+    };
   }
 
   /**
@@ -226,6 +239,7 @@ export async function listCreatorFinances(
 
     let dataStatus: DataStatus = "never";
     let data: ProfitAndLoss | null = null;
+    let comparison: RowComparison | null = null;
 
     if (snap) {
       if (snap.status === "error") {
@@ -245,6 +259,18 @@ export async function listCreatorFinances(
           const { from, to } = sliceIndices(stored.months, resolved);
           data = slicePnl(stored, from, to);
           dataStatus = data.empty ? "empty" : "ok";
+          // Every comparison the table can ask for, computed up front: it's
+          // three sums over months already in hand, and it makes switching
+          // between them in the UI free of a round trip.
+          const windows = comparisonWindows(period, now, c.fiscalYearStartMonth);
+          if (windows) {
+            comparison = {
+              windows,
+              current: windowTotals(stored, windows.current),
+              "previous-year": windowTotals(stored, windows["previous-year"]),
+              "previous-period": windowTotals(stored, windows["previous-period"]),
+            };
+          }
         } else {
           dataStatus = snap.status === "empty" ? "empty" : "error";
         }
@@ -263,6 +289,7 @@ export async function listCreatorFinances(
       dataStatus,
       dataMessage: dataMessage(dataStatus, c),
       data,
+      comparison,
       lastSyncedAt: syncedAt?.toISOString() ?? null,
       // Computed here so the client never does date maths to count stale rows.
       stale: syncedAt ? now.getTime() - syncedAt.getTime() > STALE_MS : false,
@@ -275,5 +302,13 @@ export async function listCreatorFinances(
     rows,
     aggregate: aggregateRows(rows),
     years: availableYears([...allMonths]),
+    comparison: calendarWindows
+      ? {
+          ...calendarWindows,
+          offCalendar: connections.filter(
+            (c) => c.status !== "disabled" && c.fiscalYearStartMonth !== 1,
+          ).length,
+        }
+      : null,
   };
 }

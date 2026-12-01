@@ -34,7 +34,13 @@ import {
   type CategoryOverrides,
   type CategorySide,
 } from "./categories";
-import { monthEndDate, monthStartDate, type MonthKey } from "./periods";
+import {
+  monthEndDate,
+  monthStartDate,
+  sliceIndices,
+  windowLength,
+  type MonthKey,
+} from "./periods";
 import {
   TOTALS_KEYS,
   zeroMonthly,
@@ -644,4 +650,28 @@ export function slicePnl(pnl: ProfitAndLoss, from: number, to: number): ProfitAn
     empty: TOTALS_KEYS.every((k) => totals[k] === 0),
     ...totals,
   };
+}
+
+/**
+ * The eight totals over one month window — the growth comparison's read, which
+ * needs the bottom lines of two windows and none of the ledger slicePnl builds.
+ *
+ * Null unless the cache holds EVERY month of the window. sliceIndices clamps,
+ * which is right for a period view ("a client onboarded in March has no
+ * January") but wrong here: a baseline missing half its months is a smaller
+ * number, and growth measured against it is a finding about the cache.
+ */
+export function windowTotals(
+  pnl: ProfitAndLoss,
+  window: { startMonth: MonthKey; endMonth: MonthKey },
+): ProfitAndLossTotals | null {
+  const length = windowLength(window);
+  const { from, to } = sliceIndices(pnl.months, window);
+  if (!length || to - from !== length) return null;
+  return Object.fromEntries(
+    TOTALS_KEYS.map((k) => [
+      k,
+      (pnl.monthly[k] ?? []).slice(from, to).reduce((a, b) => a + b, 0),
+    ]),
+  ) as ProfitAndLossTotals;
 }

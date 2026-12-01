@@ -319,3 +319,114 @@ export function sliceIndices(
   }
   return from === -1 ? { from: 0, to: 0 } : { from, to: to + 1 };
 }
+
+/* ────────────────────────── comparisons ────────────────────────── */
+
+/**
+ * What a period is compared against. QuickBooks' own two choices, under the
+ * names its comparison reports print — the firm already reads those columns.
+ */
+export const COMPARE_KEYS = ["previous-year", "previous-period"] as const;
+
+export type CompareKey = (typeof COMPARE_KEYS)[number];
+
+export const COMPARE_LABELS: Record<CompareKey, string> = {
+  "previous-year": "Previous year",
+  "previous-period": "Previous period",
+};
+
+export type MonthWindow = Pick<ResolvedPeriod, "startMonth" | "endMonth">;
+
+export type ComparisonWindows = {
+  /** The period as compared — which isn't always the period as displayed. */
+  current: MonthWindow;
+} & Record<CompareKey, MonthWindow> & {
+  /**
+   * The in-progress month, when the period reached into it and the comparison
+   * stopped short of it. Null when the period was already closed.
+   */
+  openMonth: MonthKey | null;
+  /** The period IS the open month (or starts in it), so it's compared as it stands. */
+  inProgress: boolean;
+};
+
+/**
+ * The windows a growth comparison reads, for one company.
+ *
+ * Both sides are the same length — that's the whole point of a comparison —
+ * and neither includes the month that's still open. "Year to date" on 1
+ * December is eleven closed months and one day; set against all twelve of last
+ * year's, every creator in the book reads as shrinking by a month of revenue
+ * plus whatever bookkeeping hasn't caught up. So a window that reaches the open
+ * month stops at the last closed one, on both sides, and the UI says so. "Last
+ * 12 months" rolls back a month instead, so it stays twelve.
+ *
+ * The exception is a window that STARTS in the open month (this month, or a
+ * quarter one day old): trimming it would leave nothing, so it's compared as
+ * it stands and flagged `inProgress`.
+ *
+ * Null for "all time", which has nothing before it to compare against.
+ */
+export function comparisonWindows(
+  key: PeriodKey,
+  today: Date,
+  fiscalStartMonth = 1,
+): ComparisonWindows | null {
+  if (key === "all-time") return null;
+  const r = resolvePeriod(key, today, fiscalStartMonth);
+  const nowOrd = ordinal(monthKeyOf(today.getUTCFullYear(), today.getUTCMonth() + 1));
+  let start = ordinal(r.startMonth);
+  let end = ordinal(r.endMonth);
+  // A year that hasn't started has no books on either side.
+  if (start > nowOrd) return null;
+
+  let openMonth: MonthKey | null = null;
+  let inProgress = false;
+  if (end >= nowOrd) {
+    if (key === "last-12-months") {
+      start -= 1;
+      end = nowOrd - 1;
+      openMonth = fromOrdinal(nowOrd);
+    } else if (start < nowOrd) {
+      end = nowOrd - 1;
+      openMonth = fromOrdinal(nowOrd);
+    } else {
+      end = nowOrd;
+      inProgress = true;
+    }
+  }
+
+  const length = end - start + 1;
+  const win = (a: number, b: number): MonthWindow => ({
+    startMonth: fromOrdinal(a),
+    endMonth: fromOrdinal(b),
+  });
+  return {
+    current: win(start, end),
+    "previous-year": win(start - 12, end - 12),
+    "previous-period": win(start - length, end - length),
+    openMonth,
+    inProgress,
+  };
+}
+
+/** Months in a window, inclusive. */
+export function windowLength(w: MonthWindow): number {
+  return Math.max(0, ordinal(w.endMonth) - ordinal(w.startMonth) + 1);
+}
+
+/**
+ * "Jan–Nov 2026", "2025", "Dec 2025 – Nov 2026", "Nov 2026" — a column header
+ * that says exactly which months it covers, because "previous period" alone
+ * makes the reader work out what that was.
+ */
+export function windowLabel(w: MonthWindow): string {
+  if (w.startMonth === w.endMonth) return monthLabel(w.startMonth);
+  const [sy, sm] = w.startMonth.split("-").map(Number);
+  const [ey, em] = w.endMonth.split("-").map(Number);
+  if (sy === ey) {
+    if (sm === 1 && em === 12) return String(sy);
+    return `${MONTH_NAMES[sm - 1]}–${MONTH_NAMES[em - 1]} ${sy}`;
+  }
+  return `${monthLabel(w.startMonth)} – ${monthLabel(w.endMonth)}`;
+}
