@@ -9,7 +9,7 @@
  */
 
 export const CONSENT_TEXT =
-  "I understand this is an estimate, not tax advice, and agree to be contacted by DeCypher Financials about my taxes.";
+  "I understand this is an estimate, not tax advice, and allow DeCypher Financials to contact me with recommendations and improvements through email.";
 
 export interface Lead {
   name: string;
